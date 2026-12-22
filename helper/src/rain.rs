@@ -44,6 +44,7 @@ pub const I_SEED: usize = 25;
 pub const I_SAMPLING: usize = 26;
 pub const I_EDGE_MODE: usize = 27;
 pub const I_MIX: usize = 28;
+pub const I_IRREGULARITY: usize = 29;
 
 const CONTACT_T: f32 = 0.30;
 const INV_QC: f32 = 1.487_048_8;
@@ -103,7 +104,8 @@ pub fn manifest() -> serde_json::Value {
             {"id": "seed", "name": "随机种子", "type": "slider", "default": 0, "min": 0, "max": 100, "decimals": 0, "group": "输出"},
             {"id": "sampling", "name": "采样", "type": "popup", "options": ["双线性", "双三次", "最近邻"], "default": 0, "group": "输出"},
             {"id": "edge_mode", "name": "边缘", "type": "popup", "options": ["拉伸", "重复", "镜像", "透明"], "default": 0, "group": "输出"},
-            {"id": "mix", "name": "混合 %", "type": "slider", "default": 100, "min": 0, "max": 100, "decimals": 0, "group": "输出"}
+            {"id": "mix", "name": "混合 %", "type": "slider", "default": 100, "min": 0, "max": 100, "decimals": 0, "group": "输出"},
+            {"id": "irregularity", "name": "形态不规则度 %", "type": "slider", "default": 70, "min": 0, "max": 100, "decimals": 1, "group": "流动与光学"}
         ]
     })
 }
@@ -143,6 +145,7 @@ struct Params {
     sampling: i32,
     edge_mode: i32,
     mix: f32,
+    irregularity: f32,
 }
 
 impl Params {
@@ -188,6 +191,7 @@ impl Params {
             sampling: f(I_SAMPLING, 0.0).round() as i32,
             edge_mode: f(I_EDGE_MODE, 0.0).round() as i32,
             mix: clamp01(f(I_MIX, 100.0) * 0.01),
+            irregularity: clamp01(f(I_IRREGULARITY, 70.0) * 0.01),
         }
     }
 }
@@ -419,27 +423,91 @@ fn resample_rgba(src: &[f32], sw: usize, sh: usize, dw: usize, dh: usize) -> Vec
     out
 }
 
-// ---------------------------------------------------------------- Procedural Rain Field (v4.0 Parity)
+// ---------------------------------------------------------------- Procedural Rain Field (v5.1 Organic Glass Physics)
+
+#[inline]
+fn value_noise_2d(x: f32, y: f32, seed: u32) -> f32 {
+    let xi = x.floor();
+    let yi = y.floor();
+    let tx = x - xi;
+    let ty = y - yi;
+    let ux = tx * tx * (3.0 - 2.0 * tx);
+    let uy = ty * ty * (3.0 - 2.0 * ty);
+    let ix = xi as i32;
+    let iy = yi as i32;
+    let h = |gx: i32, gy: i32| -> f32 {
+        unit(hash_u32(
+            (gx as u32).wrapping_mul(0x9e37_79b9)
+                ^ (gy as u32).wrapping_mul(0x85eb_ca6b)
+                ^ seed,
+        )) * 2.0
+            - 1.0
+    };
+    let a = h(ix, iy);
+    let b = h(ix + 1, iy);
+    let c = h(ix, iy + 1);
+    let d = h(ix + 1, iy + 1);
+    (a + (b - a) * ux) + ((c + (d - c) * ux) - (a + (b - a) * ux)) * uy
+}
+
+#[inline]
+fn fbm_glass_2d(x: f32, y: f32, seed: u32) -> f32 {
+    0.65 * value_noise_2d(x, y, seed)
+        + 0.35 * value_noise_2d(x * 2.13 + 17.3, y * 2.07 - 9.1, seed ^ 0x510e_527f)
+}
 
 #[inline]
 fn stick_slip(ph: f32, wobble_off: f32) -> f32 {
     let tau = ph * TAU + wobble_off;
-    let delta =
-        0.32 * (tau.sin() - wobble_off.sin()) + 0.05 * ((2.0 * tau).sin() - (2.0 * wobble_off).sin());
+    let delta = 0.34 * (tau.sin() - wobble_off.sin())
+        + 0.11 * ((2.0 * tau + 0.6).sin() - (2.0 * wobble_off + 0.6).sin())
+        + 0.05 * ((3.7 * tau - 0.9).sin() - (3.7 * wobble_off - 0.9).sin());
     ph + delta * (1.0 / TAU)
 }
 
+/// Multi-scale glass-grain capillary path with erratic sideways pinning kinks
+/// instead of a smooth symmetric sine ribbon.
 #[inline]
-fn streak_path(y: f32, x0: f32, p1: f32, p2: f32, p3: f32, amp: f32) -> (f32, f32) {
-    let f1 = 0.010;
-    let f2 = 0.028;
-    let f3 = 0.068;
+fn streak_path(
+    y: f32,
+    x0: f32,
+    p1: f32,
+    p2: f32,
+    p3: f32,
+    amp: f32,
+    grain_scale: f32,
+    salt: u32,
+    irreg: f32,
+) -> (f32, f32) {
+    let f1 = 0.0085;
+    let f2 = 0.024;
+    let f3 = 0.061;
     let a1 = y * f1 + p1;
     let a2 = y * f2 + p2;
     let a3 = y * f3 + p3;
-    let x = x0 + amp * (0.55 * a1.sin() + 0.30 * a2.sin() + 0.15 * a3.sin());
-    let slope = amp * (0.55 * f1 * a1.cos() + 0.30 * f2 * a2.cos() + 0.15 * f3 * a3.cos());
-    (x, slope)
+    let base_x = amp * (0.48 * a1.sin() + 0.30 * a2.sin() + 0.18 * a3.sin());
+    let base_slope = amp * (0.48 * f1 * a1.cos() + 0.30 * f2 * a2.cos() + 0.18 * f3 * a3.cos());
+
+    if irreg <= 0.001 {
+        return (x0 + base_x, base_slope);
+    }
+
+    let gs = grain_scale.max(8.0);
+    let ny = y / gs;
+    let gseed = salt ^ ((p1 * 1000.0) as u32).wrapping_mul(0x27d4_eb2d);
+    let eps = 0.08;
+    let n_c = fbm_glass_2d(x0 / (gs * 1.4), ny, gseed);
+    let n_p = fbm_glass_2d(x0 / (gs * 1.4), ny + eps, gseed);
+    let n_m = fbm_glass_2d(x0 / (gs * 1.4), ny - eps, gseed);
+    let kink_raw = value_noise_2d(x0 * 0.017, ny * 2.4 + p3, gseed ^ 0x6a09_e667);
+    let kink_p = value_noise_2d(x0 * 0.017, (ny + eps) * 2.4 + p3, gseed ^ 0x6a09_e667);
+    let kink_m = value_noise_2d(x0 * 0.017, (ny - eps) * 2.4 + p3, gseed ^ 0x6a09_e667);
+    // Sharpen pinning kinks via signed cubic bend for realistic capillary jogs
+    let warp_x = amp * irreg * (0.48 * n_c + 0.24 * kink_raw * kink_raw.abs());
+    let dn = (n_p - n_m) / (2.0 * eps * gs);
+    let dk = (kink_p * kink_p.abs() - kink_m * kink_m.abs()) / (2.0 * eps * gs);
+    let warp_slope = amp * irreg * (0.48 * dn + 0.24 * dk);
+    (x0 + base_x + warp_x, base_slope + warp_slope)
 }
 
 struct RainField {
@@ -483,14 +551,42 @@ fn splat_organic_drop(
     w3s: f32,
     weight: f32,
     type_disp: f32,
+    irreg: f32,
+    drop_seed: u32,
+    salt: u32,
 ) {
     if ra_vis < 0.55 || rb_vis < 0.55 || weight <= CONTACT_T * 0.55 {
         return;
     }
     let ra_s = ra_vis * INV_QC;
     let rb_s = rb_vis * INV_QC;
-    let pad_x = ra_s * (1.10 + sag * 1.10);
-    let pad_y = rb_s * 1.15;
+    // Larger heavy drops deform significantly more from gravity & contact-angle pinning
+    // than tiny surface-tension micro-beads.
+    let size_flex = clamp01((ra_vis.max(rb_vis) - 2.0) / 14.0);
+    let org = irreg * (0.32 + 0.68 * size_flex);
+
+    let dh1 = hash_u32(drop_seed ^ 0x6c8e_9cf5);
+    let dh2 = hash_u32(dh1 ^ 0x85eb_ca6b);
+    let dh3 = hash_u32(dh2.wrapping_add(0x9e37_79b9));
+    let dh4 = hash_u32(dh3 ^ 0x27d4_eb2d);
+    let dh5 = hash_u32(dh4.wrapping_add(0x1656_67b1));
+
+    // Per-drop natural tilt & horizontal skew so hanging drops aren't rigidly vertical
+    let tilt = (unit(dh1) - 0.5) * 0.34 * org;
+    let cos_t = tilt.cos();
+    let sin_t = tilt.sin();
+    let skew_x = (unit(dh2) - 0.5) * 0.22 * org;
+    // Extra angular harmonics (4th & 5th) for subtle contact-line pinning (avoid crumpled blobs)
+    let w4c = (unit(dh3) - 0.5) * 0.055 * org;
+    let w4s = (unit(dh4) - 0.5) * 0.055 * org;
+    let w5c = (unit(dh5) - 0.5) * 0.025 * org;
+    let w5s = (unit(dh1 ^ dh5) - 0.5) * 0.025 * org;
+    let harm_gain = 1.0 + 1.05 * org;
+
+    let warp_amp = 0.085 * org;
+    let grain_freq = (0.72 / ra_s.max(5.0)).clamp(0.025, 0.14);
+    let pad_x = ra_s * (1.28 + sag * 1.25 + 0.30 * org);
+    let pad_y = rb_s * (1.32 + 0.28 * org);
 
     let wf1 = (fld.w - 1) as f32;
     let hf1 = (fld.h - 1) as f32;
@@ -509,44 +605,77 @@ fn splat_organic_drop(
 
     let inv_ra_s = 1.0 / ra_s;
     let inv_rb_s = 1.0 / rb_s;
-    let belly_shift = 0.18 * sag;
-    let disp_rx = ra_vis * 2.30 * type_disp;
-    let disp_ry = rb_vis * 2.30 * type_disp;
+    // Gravity pulls mass toward bottom belly (+v) while pinching upper tail (-v)
+    let belly_shift = (0.18 + 0.12 * org) * sag;
+    let disp_rx = ra_vis * 2.45 * type_disp;
+    let disp_ry = rb_vis * 2.45 * type_disp;
     let gw = fld.w;
+    let gseed_x = salt ^ 0x3c6e_f372;
+    let gseed_y = salt ^ 0xbb67_ae85;
+    let use_warp = warp_amp > 0.008 && ra_vis >= 2.2;
 
     for py in y0..=y1 {
         let dy_px = py as f32 + 0.5 - cy;
-        let v = dy_px * inv_rb_s;
-        let v_c = v.clamp(-1.0, 1.0);
-        let width_scale = 1.0 + sag * v_c;
-        let inv_ws = 1.0 / width_scale;
-        let v_belly = v - belly_shift;
-        let vb2 = v_belly * v_belly;
-        let sag_y_k = if v > -1.0 && v < 1.0 {
-            sag * inv_ws * inv_rb_s
-        } else {
-            0.0
-        };
         let row = py * gw;
+        let py_f = py as f32 + 0.5;
 
         for px in x0..=x1 {
             let dx_px = px as f32 + 0.5 - cx;
-            let u = dx_px * inv_ra_s;
+            // Rotate into tilted drop frame
+            let rx = dx_px * cos_t + dy_px * sin_t;
+            let ry = -dx_px * sin_t + dy_px * cos_t;
+
+            // Glass-anchored 2D contact-line domain warp (catches on fixed glass flaws as drop slides)
+            let (wx, wy) = if use_warp {
+                let gx_n = (px as f32 + 0.5) * grain_freq;
+                let gy_n = py_f * grain_freq;
+                (
+                    fbm_glass_2d(gx_n, gy_n, gseed_x) * warp_amp,
+                    fbm_glass_2d(gx_n + 11.7, gy_n - 5.3, gseed_y) * warp_amp,
+                )
+            } else {
+                (0.0, 0.0)
+            };
+
+            let v_raw = ry * inv_rb_s + wy;
+            let v_c = v_raw.clamp(-1.0, 1.0);
+            // Flattened heavy lower belly + slightly tapered/pinched upper trailing edge (pear/D-shape)
+            let top_pinch = if v_c < 0.0 { 1.0 + 0.14 * org * v_c } else { 1.0 };
+            let width_scale = ((1.0 + sag * (1.0 + 0.45 * org) * v_c) * top_pinch).max(0.45);
+            let inv_ws = 1.0 / width_scale;
+            let v_belly = v_raw - belly_shift;
+            // Slight gravity bottom flattening (steeper bottom rim, gentler top tail)
+            let v_prof = if v_belly > 0.0 {
+                v_belly * (1.0 + 0.16 * org * v_belly.min(1.0))
+            } else {
+                v_belly
+            };
+            let u = rx * inv_ra_s + wx - skew_x * v_belly;
             let u_eff = u * inv_ws;
-            let r2 = u_eff * u_eff + vb2;
-            if r2 >= 1.21 {
+            let r2 = u_eff * u_eff + v_prof * v_prof;
+            if r2 >= 1.56 {
                 continue;
             }
 
             let (rmod, q2) = if r2 > 1.0e-6 {
                 let inv_r = inv_sqrt(r2);
                 let ca = u_eff * inv_r;
-                let sa = v_belly * inv_r;
+                let sa = v_prof * inv_r;
                 let c2 = ca * ca - sa * sa;
                 let s2 = 2.0 * ca * sa;
                 let c3 = c2 * ca - s2 * sa;
                 let s3 = s2 * ca + c2 * sa;
-                let rm = 1.0 + w2c * c2 + w2s * s2 + w3c * c3 + w3s * s3;
+                let c4 = c2 * c2 - s2 * s2;
+                let s4 = 2.0 * c2 * s2;
+                let c5 = c4 * ca - s4 * sa;
+                let s5 = s4 * ca + c4 * sa;
+                let rm = (1.0
+                    + harm_gain * (w2c * c2 + w2s * s2 + w3c * c3 + w3s * s3)
+                    + w4c * c4
+                    + w4s * s4
+                    + w5c * c5
+                    + w5s * s5)
+                    .clamp(0.58, 1.48);
                 (rm, r2 / (rm * rm))
             } else {
                 (1.0, 0.0)
@@ -554,23 +683,37 @@ fn splat_organic_drop(
 
             if q2 < 1.0 {
                 let t = 1.0 - q2;
-                let f = t * t * weight;
+                // Slightly steeper meniscus profile on heavy bottom half (+v_belly)
+                let grav_bias = 1.0 + 0.22 * org * v_c;
+                let f = t * t * weight * grav_bias;
                 let idx = row + px;
                 fld.fbuf[idx] += f;
 
-                let k_g = -4.0 * weight * t / (rmod * rmod);
+                let sag_y_k = if v_raw > -1.0 && v_raw < 1.0 {
+                    sag * (1.0 + 0.45 * org) * inv_ws * inv_rb_s
+                } else {
+                    0.0
+                };
+                let k_g = -4.0 * weight * grav_bias * t / (rmod * rmod);
                 let df_due = k_g * u_eff;
-                let df_dvb = k_g * v_belly;
-                let df_dx = df_due * inv_ra_s * inv_ws;
-                let df_dy = df_dvb * inv_rb_s - df_due * u_eff * sag_y_k;
+                let df_dvb = k_g * v_prof;
+                let df_drx = df_due * inv_ra_s * inv_ws;
+                let df_dry = df_dvb * inv_rb_s - df_due * (u_eff * sag_y_k + skew_x * inv_ws * inv_rb_s);
+                // Rotate gradient back to screen coordinates
+                let df_dx = df_drx * cos_t - df_dry * sin_t;
+                let df_dy = df_drx * sin_t + df_dry * cos_t;
                 fld.gxb[idx] += df_dx;
                 fld.gyb[idx] += df_dy;
 
+                // Blend a subtle organic local ripple into the fallback radial displacement
+                // (primary Snell refraction is driven by the true merged gradient gx/gy in shade_rows).
                 let q_vis2 = (q2 * 2.22).min(1.0);
-                let bend = 1.0 + 0.85 * q_vis2;
+                let bend = (1.0 + 0.90 * q_vis2) * grav_bias;
                 let inv_rm = 1.0 / rmod;
-                let disp_x = -(u_eff * inv_rm) * disp_rx * bend;
-                let disp_y = -(v_belly * inv_rm) * disp_ry * bend;
+                let lx_d = -(u_eff * inv_rm) * disp_rx * bend;
+                let ly_d = -(v_prof * inv_rm) * disp_ry * bend;
+                let disp_x = lx_d * cos_t - ly_d * sin_t;
+                let disp_y = lx_d * sin_t + ly_d * cos_t;
                 fld.dxb[idx] += disp_x * f;
                 fld.dyb[idx] += disp_y * f;
             }
@@ -648,16 +791,26 @@ fn build_rain_field(w: usize, h: usize, p: &Params, time: f32) -> RainField {
             let wf1 = wf - 1.0;
 
             if y1 >= y0 && y_head >= 0.0 {
+                let grain_s = (head_r * 3.8).max(22.0);
                 for py in y0..=y1 {
                     let y_center = py as f32 + 0.5;
                     let d = y_head - y_center;
                     if d >= 0.0 && d <= trail_len {
                         let t_tr = d * inv_tl;
-                        let (xc, slope) = streak_path(y_center, x0, p1, p2, p3, amp);
-                        let w_mod = 0.65 + 0.35 * (y_center * 0.047 + p2).sin();
+                        let (xc, slope) = streak_path(y_center, x0, p1, p2, p3, amp, grain_s, salt, p.irregularity);
+                        // Irregular Rayleigh-Plateau pinching & necking instead of pure sine wave
+                        let pinch_n = value_noise_2d(
+                            x0 * 0.031,
+                            y_center / (head_r * 2.3).max(10.0) + p2,
+                            salt ^ (s as u32).wrapping_mul(0x85eb_ca6b),
+                        );
+                        let w_mod_sin = 0.68 + 0.32 * (y_center * 0.043 + p2).sin();
+                        let w_mod = (w_mod_sin * (1.0 - 0.55 * p.irregularity)
+                            + (0.58 + 0.58 * pinch_n).clamp(0.18, 1.35) * (0.55 * p.irregularity))
+                            .max(0.15);
                         let tail_fade = smoothstep01((1.0 - t_tr) * 5.0);
                         let w_vis = head_r
-                            * (0.38 + 0.22 * (1.0 - t_tr))
+                            * (0.36 + 0.24 * (1.0 - t_tr))
                             * w_mod
                             * (0.45 + 0.55 * tail_fade);
                         let weight = 0.72 + 0.28 * tail_fade;
@@ -708,25 +861,29 @@ fn build_rain_field(w: usize, h: usize, p: &Params, time: f32) -> RainField {
                 }
             }
 
+            let grain_s = (head_r * 3.8).max(22.0);
             if y_head > -head_r * 3.0 && y_head < hf + head_r * 3.0 {
-                let (hx, _) = streak_path(y_head, x0, p1, p2, p3, amp);
+                let (hx, _) = streak_path(y_head, x0, p1, p2, p3, amp, grain_s, salt, p.irregularity);
                 splat_organic_drop(
                     &mut fld,
                     hx,
                     y_head,
                     head_r * 0.88,
-                    head_r * 1.38,
-                    0.30,
-                    (unit(h2) - 0.5) * 0.08,
-                    (unit(h3) - 0.5) * 0.08,
-                    (unit(h4) - 0.5) * 0.06,
-                    (unit(h5) - 0.5) * 0.06,
+                    head_r * 1.42,
+                    0.34,
+                    (unit(h2) - 0.5) * 0.14,
+                    (unit(h3) - 0.5) * 0.14,
+                    (unit(h4) - 0.5) * 0.10,
+                    (unit(h5) - 0.5) * 0.10,
                     1.0,
                     p.streak_disp,
+                    p.irregularity,
+                    h0,
+                    salt,
                 );
             }
 
-            let step = (head_r * 4.8).max(26.0);
+            let step = (head_r * 4.6).max(24.0);
             let y_lo = (y_head - trail_len * 1.15).max(-step);
             let y_hi = (y_head - head_r * 1.8).min(hf + step);
             if y_hi > y_lo {
@@ -741,26 +898,29 @@ fn build_rain_field(w: usize, h: usize, p: &Params, time: f32) -> RainField {
                     if unit(bh) < 0.72 {
                         let bh2 = hash_u32(bh ^ 0xa5a5_5a5a);
                         let bh3 = hash_u32(bh2.wrapping_add(0x6a09_e667));
-                        let y_b = (bi as f32 + 0.25 + 0.50 * unit(bh2)) * step;
+                        let y_b = (bi as f32 + 0.18 + 0.64 * unit(bh2)) * step;
                         let lag = y_head - y_b;
                         if lag > head_r * 1.8 && lag < trail_len * 1.15 {
                             let lag_t = clamp01(lag / (trail_len * 1.15).max(1.0));
                             let fade_b = 1.0 - smoothstep01((lag_t - 0.65) * 2.86) * 0.45;
-                            let rb = head_r * (0.28 + 0.22 * unit(bh3)) * (1.0 - 0.50 * lag_t);
-                            let (xb, _) = streak_path(y_b, x0, p1, p2, p3, amp);
+                            let rb = head_r * (0.24 + 0.30 * unit(bh3)) * (1.0 - 0.46 * lag_t);
+                            let (xb, _) = streak_path(y_b, x0, p1, p2, p3, amp, grain_s, salt, p.irregularity);
                             splat_organic_drop(
                                 &mut fld,
-                                xb,
+                                xb + (unit(bh ^ bh2) - 0.5) * head_r * 0.65 * p.irregularity,
                                 y_b,
-                                rb * 0.90,
-                                rb * 1.18,
-                                0.22,
-                                (unit(bh) - 0.5) * 0.08,
-                                (unit(bh2) - 0.5) * 0.08,
-                                (unit(bh3) - 0.5) * 0.06,
-                                (unit(bh ^ bh3) - 0.5) * 0.06,
+                                rb * 0.88,
+                                rb * (1.12 + 0.28 * unit(bh3)),
+                                0.24,
+                                (unit(bh) - 0.5) * 0.14,
+                                (unit(bh2) - 0.5) * 0.14,
+                                (unit(bh3) - 0.5) * 0.10,
+                                (unit(bh ^ bh3) - 0.5) * 0.10,
                                 fade_b,
                                 p.streak_disp,
+                                p.irregularity,
+                                bh,
+                                salt,
                             );
                         }
                     }
@@ -839,26 +999,29 @@ fn build_rain_field(w: usize, h: usize, p: &Params, time: f32) -> RainField {
                         if u_slip > 0.35 {
                             let y_res = by + slide_dist * 0.28;
                             let x_res = bx + drift_amp * (y_res * 0.045 + drift_p).sin();
-                            let r_res = r_vis * (0.28 + 0.12 * unit(h7)) * vanish;
+                            let r_res = r_vis * (0.28 + 0.14 * unit(h7)) * vanish;
                             splat_organic_drop(
                                 &mut fld,
                                 x_res,
                                 y_res,
-                                r_res * 0.92,
-                                r_res * 1.15,
-                                0.18,
+                                r_res * 0.90,
+                                r_res * 1.18,
+                                0.20,
                                 w2c,
                                 w2s,
                                 w3c,
                                 w3s,
                                 0.90,
                                 p.big_disp,
+                                p.irregularity,
+                                h6 ^ h7,
+                                salt,
                             );
                         }
 
                         let r_cur = r_vis * (0.65 + 0.35 * life_scale);
-                        let sag = 0.24 + 0.10 * u_slip;
-                        let aspect_y = 1.18 + 0.18 * unit(h7);
+                        let sag = 0.26 + 0.14 * u_slip;
+                        let aspect_y = 1.18 + 0.24 * unit(h7);
                         splat_organic_drop(
                             &mut fld,
                             cx,
@@ -872,16 +1035,42 @@ fn build_rain_field(w: usize, h: usize, p: &Params, time: f32) -> RainField {
                             w3s,
                             1.0,
                             p.big_disp,
+                            p.irregularity,
+                            h0,
+                            salt,
                         );
+                        // Clinging satellite micro-lobes fuse via metaball field into organic blobs
+                        if p.irregularity > 0.20 && unit(h3 ^ h7) < 0.72 {
+                            let sat_ang = unit(h2 ^ h5) * TAU;
+                            let sat_dist = r_cur * (0.58 + 0.36 * unit(h4 ^ h6));
+                            let sat_r = r_cur * (0.34 + 0.24 * unit(h1 ^ h7));
+                            splat_organic_drop(
+                                &mut fld,
+                                cx + sat_ang.cos() * sat_dist,
+                                cy + sat_ang.sin() * sat_dist * 0.85,
+                                sat_r,
+                                sat_r * (1.0 + 0.24 * unit(h5)),
+                                0.18,
+                                w2s,
+                                -w2c,
+                                w3s,
+                                w3c,
+                                0.88,
+                                p.big_disp,
+                                p.irregularity,
+                                h0 ^ 0x9e37_79b9,
+                                salt,
+                            );
+                        }
                     } else {
                         let r_cur = r_vis * (0.62 + 0.38 * life_scale);
-                        let sag = 0.22 + 0.08 * ph;
-                        let aspect_y = 1.12 + 0.14 * unit(h7);
+                        let sag = 0.24 + 0.10 * ph;
+                        let aspect_y = 1.10 + 0.20 * unit(h7);
                         splat_organic_drop(
                             &mut fld,
                             bx,
                             by,
-                            r_cur * (0.94 + 0.12 * unit(h1)),
+                            r_cur * (0.92 + 0.16 * unit(h1)),
                             r_cur * aspect_y,
                             sag,
                             w2c,
@@ -890,7 +1079,32 @@ fn build_rain_field(w: usize, h: usize, p: &Params, time: f32) -> RainField {
                             w3s,
                             1.0,
                             p.big_disp,
+                            p.irregularity,
+                            h0,
+                            salt,
                         );
+                        if p.irregularity > 0.20 && unit(h2 ^ h6) < 0.65 {
+                            let sat_ang = unit(h1 ^ h5) * TAU;
+                            let sat_dist = r_cur * (0.55 + 0.38 * unit(h3 ^ h4));
+                            let sat_r = r_cur * (0.30 + 0.26 * unit(h6 ^ h7));
+                            splat_organic_drop(
+                                &mut fld,
+                                bx + sat_ang.cos() * sat_dist,
+                                by + sat_ang.sin() * sat_dist,
+                                sat_r,
+                                sat_r * (0.95 + 0.28 * unit(h4)),
+                                0.16,
+                                w2c,
+                                w2s,
+                                -w3c,
+                                w3s,
+                                0.86,
+                                p.big_disp,
+                                p.irregularity,
+                                h0 ^ 0x510e_527f,
+                                salt,
+                            );
+                        }
                     }
                 }
             }
@@ -961,12 +1175,15 @@ fn build_rain_field(w: usize, h: usize, p: &Params, time: f32) -> RainField {
                     r_vis * (0.90 + 0.18 * unit(h1)),
                     r_vis * (1.02 + 0.22 * unit(h2)),
                     0.16,
-                    (unit(h1) - 0.5) * 0.12,
-                    (unit(h2) - 0.5) * 0.12,
-                    (unit(h3) - 0.5) * 0.08,
-                    (unit(h4) - 0.5) * 0.08,
+                    (unit(h1) - 0.5) * 0.16,
+                    (unit(h2) - 0.5) * 0.16,
+                    (unit(h3) - 0.5) * 0.12,
+                    (unit(h4) - 0.5) * 0.12,
                     1.0,
                     p.small_disp,
+                    p.irregularity,
+                    h0,
+                    salt,
                 );
             }
         }
@@ -1024,12 +1241,15 @@ fn build_rain_field(w: usize, h: usize, p: &Params, time: f32) -> RainField {
                     r_vis,
                     r_vis * (1.02 + 0.16 * unit(h4)),
                     0.12,
-                    (unit(h1) - 0.5) * 0.10,
-                    (unit(h2) - 0.5) * 0.10,
+                    (unit(h1) - 0.5) * 0.14,
+                    (unit(h2) - 0.5) * 0.14,
                     0.0,
                     0.0,
                     1.0,
                     p.small_disp,
+                    p.irregularity * 0.65,
+                    h0,
+                    salt,
                 );
             }
         }
@@ -1343,15 +1563,30 @@ pub fn render(
                             let u_in = clamp01((f - CONTACT_T) * inv_span_t);
                             let q_norm_p = (1.0 - u_in).max(0.0).sqrt();
                             let inv_g = if g_mag > 1.0e-5 { 1.0 / g_mag } else { 0.0 };
+                            // Outward meniscus normal from the TRUE merged metaball heightfield gradient (gx, gy).
+                            let ex = -gx * inv_g;
+                            let ey = -gy * inv_g;
+                            let rad_dx = pf.dxb[idx] * inv_f;
+                            let rad_dy = pf.dyb[idx] * inv_f;
+                            let rad_mag = (rad_dx * rad_dx + rad_dy * rad_dy).sqrt();
+                            // Snell-like non-linear bending along the exact irregular meniscus & saddle bridges:
+                            // smooth convex magnification at center, gentle wide-angle curve toward contact rim.
+                            let grad_blend = 0.42 + 0.28 * params_ref.irregularity;
+                            let rim_snell = 0.58 + 0.68 * q_norm_p * q_norm_p;
+                            // Subtle gravity-thickened bottom-belly magnification bias (+ey)
+                            let belly_gain = 1.0 + 0.16 * params_ref.irregularity * ey.max(0.0);
+                            let g_disp_mag = rad_mag * (0.68 + 0.38 * rim_snell) * belly_gain;
+                            let gx_disp = ex * g_disp_mag;
+                            let gy_disp = ey * g_disp_mag;
                             ds_p = DropSample {
                                 alpha: alpha_p,
                                 q_norm: q_norm_p,
                                 rim_band: smoothstep01(1.0 - u_in * 2.8),
-                                ex: -gx * inv_g,
-                                ey: -gy * inv_g,
+                                ex,
+                                ey,
                                 spec_aa: 1.0 - 0.72 * smoothstep01((g_mag - 0.38) * 1.4),
-                                dx: pf.dxb[idx] * inv_f,
-                                dy: pf.dyb[idx] * inv_f,
+                                dx: rad_dx + (gx_disp - rad_dx) * grad_blend,
+                                dy: rad_dy + (gy_disp - rad_dy) * grad_blend,
                             };
                         }
                     }
@@ -1506,16 +1741,19 @@ pub fn render(
 
                         let lit_dot = combined.ex * lnx + combined.ey * lny;
                         let opp = clamp01(-lit_dot);
-                        let dark_side = 0.55 + 0.45 * opp;
-                        let dark_rim =
-                            combined.rim_band * dark_side * (0.40 * params_ref.hi_k.min(1.4)).min(0.46);
+                        let dark_side = 0.52 + 0.48 * opp;
+                        let grav_shadow = 1.0 + 0.22 * params_ref.irregularity * combined.ey.max(0.0);
+                        let dark_rim = combined.rim_band
+                            * dark_side
+                            * grav_shadow
+                            * (0.44 * params_ref.hi_k.min(1.4)).min(0.52);
                         r *= 1.0 - dark_rim;
                         g *= 1.0 - dark_rim;
                         b *= 1.0 - dark_rim;
 
                         let lum = clamp01(r * 0.299 + g * 0.587 + b * 0.114);
                         let caustic =
-                            combined.rim_band * opp * opp * 0.28 * params_ref.hi_k * (0.40 + 0.60 * lum);
+                            combined.rim_band * opp * opp * 0.34 * params_ref.hi_k * (0.38 + 0.62 * lum);
 
                         let ndh = (nx * hx + ny * hy + hz) * invn;
                         let dir = clamp01(ndh);
@@ -1525,7 +1763,17 @@ pub fn render(
                         let p16 = p8 * p8;
                         let p32 = p16 * p16;
                         let curve_gate = smoothstep01((combined.q_norm - 0.08) * 3.0);
-                        let spec = (p32 * 0.72 * combined.spec_aa + p12 * 0.06)
+                        // Subtle surface-tension ripple breaks cartoon circular dot speculars
+                        let sp_break = 1.0
+                            - 0.32
+                                * params_ref.irregularity
+                                * value_noise_2d(
+                                    x as f32 * 0.24,
+                                    yf * 0.24,
+                                    (params_ref.seed * 1000.0) as u32 ^ 0x1f83_d9ab,
+                                )
+                                .max(0.0);
+                        let spec = (p32 * 0.78 * combined.spec_aa * sp_break + p12 * 0.05)
                             * curve_gate
                             * params_ref.hi_k
                             * (1.0 - 0.45 * lum);
@@ -1602,4 +1850,91 @@ pub fn render(
     }
 
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    struct NoLayers;
+    impl Layers for NoLayers {
+        fn layer_image(&mut self, _: &str, _: i64, _: f64, _: usize, _: usize) -> Option<(usize, usize, Vec<f32>)> {
+            None
+        }
+    }
+
+    fn make_grid(w: usize, h: usize) -> Vec<f32> {
+        let mut buf = vec![0.0f32; w * h * 4];
+        for y in 0..h {
+            for x in 0..w {
+                let o = (y * w + x) * 4;
+                let line = (x % 16 == 0) || (y % 16 == 0);
+                let v = if line { 0.92 } else { 0.16 + 0.35 * (y as f32 / h as f32) };
+                buf[o] = v;
+                buf[o + 1] = v * 0.95;
+                buf[o + 2] = (v * 1.1).min(1.0);
+                buf[o + 3] = 1.0;
+            }
+        }
+        buf
+    }
+
+    #[test]
+    fn irregularity_changes_silhouette_and_is_finite() {
+        let (w, h) = (320, 200);
+        let base = make_grid(w, h);
+        let mut flat0 = vec![
+            -1.0, 2.0, 0.0, 0.0, 18.0, 16.0, 100.0,
+            70.0, 90.0, 0.0, 100.0,
+            60.0, 50.0, 0.0, 100.0,
+            60.0, 65.0, 0.0, 100.0,
+            60.0, 100.0, 22.0, 85.0, 120.0, 0.0,
+            1.0, 0.0, 0.0, 100.0, 0.0,
+        ];
+        let mut b0 = base.clone();
+        render(&mut NoLayers, &mut b0, w, h, 1.0, 0.0, &flat0).unwrap();
+
+        flat0[I_IRREGULARITY] = 100.0;
+        let mut b1 = base.clone();
+        render(&mut NoLayers, &mut b1, w, h, 1.0, 0.0, &flat0).unwrap();
+
+        let mut max_diff = 0.0f32;
+        for i in 0..b0.len() {
+            assert!(b0[i].is_finite() && b1[i].is_finite());
+            max_diff = max_diff.max((b0[i] - b1[i]).abs());
+        }
+        assert!(max_diff > 0.1, "expected strong silhouette/refraction difference, got {max_diff}");
+    }
+
+    #[test]
+    fn mix_zero_is_identity() {
+        let (w, h) = (64, 64);
+        let base = make_grid(w, h);
+        let mut buf = base.clone();
+        let mut flat = vec![0.0; 30];
+        flat[I_BIG_DENSITY] = 80.0;
+        flat[I_MIX] = 0.0;
+        flat[I_IRREGULARITY] = 85.0;
+        render(&mut NoLayers, &mut buf, w, h, 1.0, 0.0, &flat).unwrap();
+        assert_eq!(buf, base);
+    }
+
+    #[test]
+    fn organic_drop_is_asymmetric_and_merged_field_smooth() {
+        let mut fld = RainField::new(128, 128);
+        splat_organic_drop(&mut fld, 56.0, 64.0, 18.0, 22.0, 0.3, 0.08, -0.05, 0.05, 0.04, 1.0, 1.0, 0.9, 12345, 7);
+        splat_organic_drop(&mut fld, 72.0, 64.0, 14.0, 16.0, 0.25, -0.06, 0.07, -0.04, 0.05, 0.95, 1.0, 0.9, 54321, 7);
+        // Check left/right asymmetry around midpoint
+        let mut diff_lr = 0.0f32;
+        for y in 40..90 {
+            for d in 1..28 {
+                let l = fld.fbuf[y * 128 + (64 - d)];
+                let r = fld.fbuf[y * 128 + (64 + d)];
+                diff_lr = diff_lr.max((l - r).abs());
+            }
+        }
+        assert!(diff_lr > 0.05, "expected organic asymmetry, got {diff_lr}");
+        assert!(fld.fbuf.iter().all(|v| v.is_finite()));
+        assert!(fld.gxb.iter().all(|v| v.is_finite()));
+    }
 }

@@ -93,8 +93,9 @@ def make_params(**overrides):
         "streak_density": 15, "streak_size": 16, "streak_phase": 17, "streak_disp": 18,
         "flow_speed": 19, "displacement": 20, "dispersion": 21,
         "highlight": 22, "light_angle": 23, "bg_blur": 24,
-        "seed": 25, "sampling": 26, "edge_mode": 27, "mix": 28,
+        "seed": 25, "sampling": 26, "edge_mode": 27, "mix": 28, "irregularity": 29,
     }
+    defaults = defaults + [70.0]
     p = list(defaults)
     for k, v in overrides.items():
         p[idx[k]] = float(v)
@@ -392,7 +393,7 @@ def main():
             m_hello.get("name") == "mos_rain"
             and man.get("name") == "mos_rain"
             and man.get("category") == "MOS Deform"
-            and len(man.get("params", [])) == 29,
+            and len(man.get("params", [])) == 30,
             f"name={man.get('name')} cat={man.get('category')} params={len(man.get('params', []))}",
         )
         h_en.send({"op": "shutdown"})
@@ -417,11 +418,11 @@ def main():
         man = effects[0].get("manifest", {}) if effects else {}
         params_meta = man.get("params", [])
         check(
-            "describe 返回 mos.rain / 29 参数 / param[0].type=layer / padding=false",
+            "describe 返回 mos.rain / 30 参数 / param[0].type=layer / padding=false",
             bool(effects)
             and man.get("id") == EFFECT
             and effects[0].get("padding") is False
-            and len(params_meta) == 29
+            and len(params_meta) == 30
             and params_meta[0].get("type") == "layer"
             and params_meta[0].get("id") == "custom_layer",
             f"len={len(params_meta)} p0={params_meta[0] if params_meta else None}",
@@ -576,6 +577,35 @@ def main():
                 ok_bl and diff_ba > 0.15 and diff_bp > 0.08,
                 f"{ms_blend:.1f}ms, vs_custom={diff_ba*100:.1f}%, vs_proc={diff_bp*100:.1f}%, {msg_bl}",
             )
+
+            # Organic silhouette grid sample & zoomed crop (irregularity 0% vs 85%)
+            gw, gh = 960, 540
+            grid = [0.0] * (gw * gh * 4)
+            for y in range(gh):
+                for x in range(gw):
+                    o = (y * gw + x) * 4
+                    is_line = (x % 24 < 2) or (y % 24 < 2)
+                    bg_r = 0.14 + 0.25 * (y / gh)
+                    bg_g = 0.20 + 0.22 * (x / gw)
+                    bg_b = 0.30 + 0.18 * (1.0 - y / gh)
+                    grid[o] = 0.92 if is_line else bg_r
+                    grid[o + 1] = 0.94 if is_line else bg_g
+                    grid[o + 2] = 0.98 if is_line else bg_b
+                    grid[o + 3] = 1.0
+            out_reg, _, _ = render_once(
+                h, fh, grid, gw, gh,
+                make_params(custom_mode=2, big_density=75, big_size=95, small_density=65, streak_density=65, streak_size=75, bg_blur=10, dispersion=30, seed=7, irregularity=0),
+                time_s=1.2,
+            )
+            out_org, _, _ = render_once(
+                h, fh, grid, gw, gh,
+                make_params(custom_mode=2, big_density=75, big_size=95, small_density=65, streak_density=65, streak_size=75, bg_blur=10, dispersion=30, seed=7, irregularity=85),
+                time_s=1.2,
+            )
+            save_png(os.path.join(OUT_DIR, "08-rain-grid-regular.png"), gw, gh, out_reg)
+            save_png(os.path.join(OUT_DIR, "09-rain-grid-organic.png"), gw, gh, out_org)
+            diff_org, chg_org = diff_stats(out_reg, out_org, len(grid))
+            check("形态不规则度 0% 与 85% 有明显有机轮廓与折射差异", diff_org > 0.12 and chg_org > 0.05, f"max_diff={diff_org:.3f}, area={chg_org*100:.1f}%")
 
             # Mix = 0 passthrough
             out_mix0, _, reqs_mix0 = render_once(

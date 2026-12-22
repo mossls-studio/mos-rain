@@ -72,6 +72,7 @@
         "en": ["Stretch", "Repeat", "Mirror", "Transparent"]
       }
     },
-    "mix": { "name": { "zh": "混合 %", "en": "Mix %" } }
+    "mix": { "name": { "zh": "混合 %", "en": "Mix %" } },
+    "irregularity": { "name": { "zh": "形态不规则度 %", "en": "Organic Irregularity %" } }
   }
 }
