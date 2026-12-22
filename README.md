@@ -127,4 +127,4 @@ $code = Get-Content tools\engine_check.jsx -Raw
 
 ## 许可 / License
 
-AGPL-3.0-or-later，见仓库根目录的 `LICENSE`。
+Apache-2.0，见仓库根目录的 `LICENSE`。
