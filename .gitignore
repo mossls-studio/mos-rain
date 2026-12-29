@@ -6,3 +6,7 @@ tests/out/
 *.rgba
 *.log
 *.pam
+
+# Ignore local Linux helper binaries
+dist/effectcraft-helper-*
+!dist/effectcraft-helper-*.exe

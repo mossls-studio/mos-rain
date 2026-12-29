@@ -21,7 +21,7 @@ use std::time::{Duration, Instant};
 
 const MAGIC: &str = "@ec-helper ";
 const PROTOCOL_VERSION: u32 = 1;
-const HELPER_VERSION: &str = "5.0.0";
+const HELPER_VERSION: &str = "6.0.0";
 const EFFECT_ID: &str = "mos.rain";
 
 #[derive(Clone, Copy, Debug, Deserialize, Serialize)]

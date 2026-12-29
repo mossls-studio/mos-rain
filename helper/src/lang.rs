@@ -174,7 +174,7 @@ pub fn localize_manifest(manifest: &mut Value) {
         {
             if let Some(g) = groups
                 .and_then(|gm| gm.get(&group_key))
-                .and_then(|v| pick(v, names))
+                .and_then(|v| pick(v, params))
             {
                 param["group"] = Value::String(g.to_owned());
             }
@@ -196,7 +196,7 @@ pub fn localize_manifest(manifest: &mut Value) {
         {
             param["options"] = Value::Array(options.clone());
         }
-        if let Some(group) = entry.get("group").and_then(|v| pick(v, names)) {
+        if let Some(group) = entry.get("group").and_then(|v| pick(v, params)) {
             param["group"] = Value::String(group.to_owned());
         }
     }
